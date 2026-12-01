@@ -20,6 +20,9 @@ let nutritionTrendRows = [];
 let withingsRows = [];
 let todayFoods = [];
 let libraryProducts = [];
+let mealPhotoDataUrl = null;
+let mealAnalysisItems = [];
+let mealAnalysisBusy = false;
 
 let scannerReader = null;
 let scannerControls = null;
@@ -175,6 +178,14 @@ async function init() {
   $("weightForm")?.addEventListener("submit", saveManualWeight);
   $("foodForm")?.addEventListener("submit", saveFood);
   $("saveManualFoodToLibrary")?.addEventListener("click", saveManualFoodToLibrary);
+  $("mealPhotoInput")?.addEventListener("change", handleMealPhotoSelection);
+  $("analyzeMealPhoto")?.addEventListener("click", analyzeMealPhoto);
+  $("clearMealPhoto")?.addEventListener("click", clearMealPhoto);
+  $("addMealIngredient")?.addEventListener("click", addMealIngredient);
+  $("saveAnalyzedMeal")?.addEventListener("click", saveAnalyzedMeal);
+  $("discardAnalyzedMeal")?.addEventListener("click", discardMealAnalysis);
+  $("mealAnalysisItems")?.addEventListener("input", handleMealIngredientInput);
+  $("mealAnalysisItems")?.addEventListener("click", handleMealIngredientAction);
   $("foodQuantityUnit")?.addEventListener("change", updateFoodUnitLabels);
   $("scanQuantityUnit")?.addEventListener("change", () => {
     updateScanUnitLabels();
@@ -1148,6 +1159,306 @@ async function saveLoggedFoodToLibrary(id, button) {
   } finally {
     if (button && button.isConnected && button.textContent !== "✓") button.disabled = false;
   }
+}
+
+/* =====================================================
+   ANALYSE PHOTO D'UN REPAS
+===================================================== */
+
+async function fileToMealDataUrl(file) {
+  if (!file || !file.type.startsWith("image/")) {
+    throw new Error("Sélectionne une image valide.");
+  }
+
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const image = new Image();
+    image.src = objectUrl;
+    await new Promise((resolve, reject) => {
+      image.onload = resolve;
+      image.onerror = () => reject(new Error("Impossible de lire cette image sur cet appareil."));
+    });
+
+    const maxDimension = 1600;
+    const scale = Math.min(1, maxDimension / Math.max(image.naturalWidth, image.naturalHeight));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+    const context = canvas.getContext("2d", { alpha: false });
+    if (!context) throw new Error("Préparation de la photo impossible.");
+    context.drawImage(image, 0, 0, canvas.width, canvas.height);
+
+    let quality = 0.82;
+    let dataUrl = canvas.toDataURL("image/jpeg", quality);
+    while (dataUrl.length * 0.75 > 7.5 * 1024 * 1024 && quality > 0.5) {
+      quality -= 0.08;
+      dataUrl = canvas.toDataURL("image/jpeg", quality);
+    }
+    if (dataUrl.length * 0.75 > 7.5 * 1024 * 1024) {
+      throw new Error("La photo reste trop volumineuse après compression. Choisis une image plus petite.");
+    }
+    return dataUrl;
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+async function handleMealPhotoSelection(event) {
+  const file = event.target.files?.[0];
+  if (!file) return;
+  try {
+    showMessage("mealPhotoMessage", "Préparation de la photo…");
+    mealPhotoDataUrl = await fileToMealDataUrl(file);
+    $("mealPhotoPreview").src = mealPhotoDataUrl;
+    $("mealPhotoPreviewWrap")?.classList.remove("hidden");
+    $("analyzeMealPhoto").disabled = false;
+    $("mealAnalysisResults")?.classList.add("hidden");
+    mealAnalysisItems = [];
+    showMessage("mealPhotoMessage", "Photo prête. Tu peux lancer l'analyse.");
+  } catch (error) {
+    clearMealPhoto();
+    showMessage("mealPhotoMessage", error.message || "Impossible de préparer la photo.", true);
+  }
+}
+
+function clearMealPhoto() {
+  mealPhotoDataUrl = null;
+  if ($("mealPhotoInput")) $("mealPhotoInput").value = "";
+  if ($("mealPhotoPreview")) $("mealPhotoPreview").removeAttribute("src");
+  $("mealPhotoPreviewWrap")?.classList.add("hidden");
+  $("analyzeMealPhoto").disabled = true;
+  $("mealAnalysisResults")?.classList.add("hidden");
+  mealAnalysisItems = [];
+}
+
+async function analyzeMealPhoto() {
+  if (!client || !currentUser) {
+    showMessage("mealPhotoMessage", "Connecte-toi pour analyser un repas.", true);
+    return;
+  }
+  if (!mealPhotoDataUrl || mealAnalysisBusy) return;
+
+  mealAnalysisBusy = true;
+  const button = $("analyzeMealPhoto");
+  button.disabled = true;
+  showMessage("mealPhotoMessage", "Analyse en cours… Cela peut prendre quelques secondes.");
+
+  try {
+    const { data, error } = await client.functions.invoke("analyze-meal-photo", {
+      body: { image: mealPhotoDataUrl }
+    });
+    if (error) {
+      let detail = error.message || "Erreur lors de l'appel de la fonction.";
+      try {
+        const response = error.context;
+        if (response && typeof response.json === "function") {
+          const payload = await response.json();
+          if (payload?.error) detail = payload.error;
+        }
+      } catch (_) {}
+      throw new Error(detail);
+    }
+    if (!data?.success || !Array.isArray(data.items)) {
+      throw new Error(data?.error || "La réponse d'analyse est incomplète.");
+    }
+
+    mealAnalysisItems = data.items.map((item, index) => {
+      const grams = Math.max(0.1, Number(item.estimated_grams) || 100);
+      const factor = grams / 100;
+      const name = String(item.name || "Aliment à préciser");
+      const normalizeName = value => String(value || "").trim().toLocaleLowerCase("fr")
+        .normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
+      const libraryMatch = libraryProducts.find(product =>
+        normalizeName(product.name) === normalizeName(name) &&
+        String(product.nutrition_basis_unit || "g") === "g"
+      );
+      return {
+        id: `meal-${Date.now()}-${index}`,
+        name,
+        preparation: String(item.preparation || ""),
+        grams,
+        kcal100: libraryMatch ? Number(libraryMatch.kcal) || 0 : (Number(item.kcal) || 0) / factor,
+        protein100: libraryMatch ? Number(libraryMatch.protein_g) || 0 : (Number(item.protein_g) || 0) / factor,
+        carbs100: libraryMatch ? Number(libraryMatch.carbs_g) || 0 : (Number(item.carbs_g) || 0) / factor,
+        fat100: libraryMatch ? Number(libraryMatch.fat_g) || 0 : (Number(item.fat_g) || 0) / factor,
+        nutritionSource: libraryMatch ? "bibliothèque personnelle" : "estimation IA",
+        confidence: String(item.confidence || "medium"),
+        assumptions: String(item.assumptions || "")
+      };
+    });
+
+    setText("mealAnalysisDescription", data.meal_description || "Repas analysé");
+    setText("mealAnalysisConfidence", `Confiance : ${data.analysis_confidence || "medium"}`);
+    setText("mealAnalysisWarnings", Array.isArray(data.warnings) ? data.warnings.join(" · ") : "");
+    renderMealAnalysisItems();
+    $("mealAnalysisResults")?.classList.remove("hidden");
+    showMessage("mealPhotoMessage", mealAnalysisItems.length
+      ? "Analyse terminée. Vérifie les aliments et les quantités avant validation."
+      : "Aucun aliment n'a pu être identifié de façon fiable. Tu peux ajouter les aliments manuellement.");
+  } catch (error) {
+    console.error("Analyse photo du repas :", error);
+    showMessage("mealPhotoMessage", `Analyse impossible : ${error.message}`, true);
+  } finally {
+    mealAnalysisBusy = false;
+    button.disabled = !mealPhotoDataUrl;
+  }
+}
+
+function renderMealAnalysisItems() {
+  const host = $("mealAnalysisItems");
+  if (!host) return;
+  host.innerHTML = mealAnalysisItems.map(item => {
+    const macros = mealItemMacros(item);
+    return `<div class="meal-ingredient" data-meal-id="${escapeHTML(item.id)}">
+      <div class="meal-ingredient-top"><label>Aliment<input class="meal-item-name" type="text" maxlength="120" value="${escapeHTML(item.name)}"></label><button class="quiet meal-item-remove" type="button" data-remove-meal-item="${escapeHTML(item.id)}" aria-label="Retirer cet aliment">×</button></div>
+      ${item.preparation ? `<p class="meal-item-assumption">Préparation : ${escapeHTML(item.preparation)}</p>` : ""}
+      <p class="meal-item-source">Valeurs : ${escapeHTML(item.nutritionSource || "estimation IA")}</p>
+      <label>Quantité estimée (g)<input class="meal-item-grams" type="number" min="0.1" max="5000" step="1" value="${number(item.grams, 1).replace(/\s/g, "").replace(",", ".")}"></label>
+      <div class="meal-item-macros"><span>${Math.round(macros.kcal)} kcal</span><span>P ${number(macros.protein, 1)} g</span><span>G ${number(macros.carbs, 1)} g</span><span>L ${number(macros.fat, 1)} g</span></div>
+      <details class="meal-item-details"><summary>Corriger les valeurs nutritionnelles / 100 g</summary><div class="meal-item-edit-grid">
+        <label>kcal<input class="meal-item-kcal" type="number" min="0" step="0.1" value="${Number(item.kcal100.toFixed(1))}"></label>
+        <label>Protéines<input class="meal-item-protein" type="number" min="0" step="0.1" value="${Number(item.protein100.toFixed(1))}"></label>
+        <label>Glucides<input class="meal-item-carbs" type="number" min="0" step="0.1" value="${Number(item.carbs100.toFixed(1))}"></label>
+        <label>Lipides<input class="meal-item-fat" type="number" min="0" step="0.1" value="${Number(item.fat100.toFixed(1))}"></label>
+      </div></details>
+      ${item.assumptions ? `<p class="meal-item-assumption">${escapeHTML(item.assumptions)}</p>` : ""}
+    </div>`;
+  }).join("");
+  updateMealAnalysisTotals();
+}
+
+function mealItemMacros(item) {
+  const factor = Math.max(0, Number(item.grams) || 0) / 100;
+  return {
+    kcal: Math.max(0, Number(item.kcal100) || 0) * factor,
+    protein: Math.max(0, Number(item.protein100) || 0) * factor,
+    carbs: Math.max(0, Number(item.carbs100) || 0) * factor,
+    fat: Math.max(0, Number(item.fat100) || 0) * factor
+  };
+}
+
+function updateMealAnalysisTotals() {
+  const totals = mealAnalysisItems.reduce((sum, item) => {
+    const macros = mealItemMacros(item);
+    sum.kcal += macros.kcal;
+    sum.protein += macros.protein;
+    sum.carbs += macros.carbs;
+    sum.fat += macros.fat;
+    return sum;
+  }, { kcal: 0, protein: 0, carbs: 0, fat: 0 });
+  setText("mealTotalKcal", String(Math.round(totals.kcal)));
+  setText("mealTotalProtein", `${number(totals.protein, 1)} g`);
+  setText("mealTotalCarbs", `${number(totals.carbs, 1)} g`);
+  setText("mealTotalFat", `${number(totals.fat, 1)} g`);
+}
+
+function handleMealIngredientInput(event) {
+  const card = event.target.closest(".meal-ingredient");
+  if (!card) return;
+  const item = mealAnalysisItems.find(entry => entry.id === card.dataset.mealId);
+  if (!item) return;
+  const fieldMap = {
+    ".meal-item-name": "name",
+    ".meal-item-grams": "grams",
+    ".meal-item-kcal": "kcal100",
+    ".meal-item-protein": "protein100",
+    ".meal-item-carbs": "carbs100",
+    ".meal-item-fat": "fat100"
+  };
+  for (const [selector, key] of Object.entries(fieldMap)) {
+    if (event.target.matches(selector)) {
+      if (key === "name") item[key] = event.target.value;
+      else {
+        const value = Number(event.target.value);
+        if (Number.isFinite(value) && value >= 0) item[key] = value;
+      }
+      break;
+    }
+  }
+  const macros = mealItemMacros(item);
+  const macroHost = card.querySelector(".meal-item-macros");
+  if (macroHost) macroHost.innerHTML = `<span>${Math.round(macros.kcal)} kcal</span><span>P ${number(macros.protein, 1)} g</span><span>G ${number(macros.carbs, 1)} g</span><span>L ${number(macros.fat, 1)} g</span>`;
+  updateMealAnalysisTotals();
+}
+
+function handleMealIngredientAction(event) {
+  const button = event.target.closest("[data-remove-meal-item]");
+  if (!button) return;
+  mealAnalysisItems = mealAnalysisItems.filter(item => item.id !== button.dataset.removeMealItem);
+  renderMealAnalysisItems();
+}
+
+function addMealIngredient() {
+  mealAnalysisItems.push({
+    id: `manual-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    name: "Nouvel aliment",
+    preparation: "",
+    nutritionSource: "saisie manuelle",
+    grams: 100,
+    kcal100: 0,
+    protein100: 0,
+    carbs100: 0,
+    fat100: 0,
+    confidence: "low",
+    assumptions: "Aliment ajouté manuellement : complète ses valeurs pour obtenir une estimation utile."
+  });
+  renderMealAnalysisItems();
+  const last = $("mealAnalysisItems")?.lastElementChild;
+  last?.querySelector(".meal-item-name")?.focus();
+  last?.querySelector(".meal-item-details")?.setAttribute("open", "");
+}
+
+async function saveAnalyzedMeal() {
+  if (!client || !currentUser || !mealAnalysisItems.length) {
+    showMessage("mealPhotoMessage", "Aucun aliment à enregistrer.", true);
+    return;
+  }
+  const button = $("saveAnalyzedMeal");
+  if (button.disabled) return;
+  const rows = [];
+  for (const item of mealAnalysisItems) {
+    const name = String(item.name || "").trim();
+    const grams = Number(item.grams);
+    if (!name || !Number.isFinite(grams) || grams <= 0 || grams > 5000) {
+      showMessage("mealPhotoMessage", "Vérifie le nom et la quantité de chaque aliment (0 à 5 000 g).", true);
+      return;
+    }
+    const macros = mealItemMacros(item);
+    rows.push({
+      user_id: currentUser.id,
+      product_name_snapshot: name,
+      quantity_g: grams,
+      quantity_value: grams,
+      quantity_unit: "g",
+      nutrition_basis_unit: "g",
+      kcal: macros.kcal,
+      protein_g: macros.protein,
+      carbs_g: macros.carbs,
+      fat_g: macros.fat
+    });
+  }
+
+  button.disabled = true;
+  showMessage("mealPhotoMessage", "Enregistrement du repas dans ton journal…");
+  try {
+    const { error } = await client.from("nutrition_logs").insert(rows);
+    if (error) throw error;
+    await loadNutrition();
+    discardMealAnalysis();
+    showMessage("mealPhotoMessage", `${rows.length} aliment(s) ajouté(s) au journal. Vérifie les quantités : l'analyse photo reste une estimation.`, false);
+  } catch (error) {
+    console.error("Enregistrement du repas analysé :", error);
+    showMessage("mealPhotoMessage", `Enregistrement impossible : ${error.message}`, true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function discardMealAnalysis() {
+  mealAnalysisItems = [];
+  $("mealAnalysisResults")?.classList.add("hidden");
+  clearMealPhoto();
+  showMessage("mealPhotoMessage", "Analyse annulée. Aucun aliment n'a été enregistré.");
 }
 
 /* =====================================================

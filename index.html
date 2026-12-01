@@ -317,6 +317,38 @@
       </div>
     </article>
 
+    <article class="panel meal-photo-panel">
+      <p class="eyebrow">ANALYSE ASSISTÉE PAR IA</p>
+      <h2>Analyser un repas en photo</h2>
+      <p class="muted">Prends une photo ou choisis une image. L'analyse estime les aliments, les portions et les macros. Tu peux tout corriger avant l'enregistrement.</p>
+      <label class="meal-photo-picker" for="mealPhotoInput">📷 Choisir ou prendre une photo</label>
+      <input id="mealPhotoInput" class="meal-photo-input" type="file" accept="image/*" capture="environment">
+      <div id="mealPhotoPreviewWrap" class="meal-photo-preview-wrap hidden">
+        <img id="mealPhotoPreview" class="meal-photo-preview" alt="Aperçu du repas à analyser">
+        <button id="clearMealPhoto" class="quiet compact" type="button">Retirer la photo</button>
+      </div>
+      <button id="analyzeMealPhoto" class="primary" type="button" disabled>Analyser la photo</button>
+      <p id="mealPhotoMessage" class="message" role="status" aria-live="polite"></p>
+      <section id="mealAnalysisResults" class="meal-analysis-results hidden" aria-live="polite">
+        <div class="meal-analysis-heading"><h3>Aliments identifiés</h3><span id="mealAnalysisConfidence" class="badge">Estimation</span></div>
+        <p id="mealAnalysisDescription" class="muted"></p>
+        <div id="mealAnalysisItems" class="meal-analysis-items"></div>
+        <button id="addMealIngredient" class="quiet compact" type="button">＋ Ajouter un aliment</button>
+        <div class="meal-analysis-totals">
+          <strong>Total estimé du repas</strong>
+          <div class="meal-total-grid">
+            <span><b id="mealTotalKcal">0</b><small>kcal</small></span>
+            <span><b id="mealTotalProtein">0</b><small>Protéines</small></span>
+            <span><b id="mealTotalCarbs">0</b><small>Glucides</small></span>
+            <span><b id="mealTotalFat">0</b><small>Lipides</small></span>
+          </div>
+        </div>
+        <p id="mealAnalysisWarnings" class="footnote"></p>
+        <button id="saveAnalyzedMeal" class="primary" type="button">Valider et ajouter au journal</button>
+        <button id="discardAnalyzedMeal" class="quiet" type="button">Annuler l'analyse</button>
+      </section>
+    </article>
+
     <div id="foodLibrarySection" class="section-title">
       <div>
         <p class="eyebrow">MES PRODUITS RÉCURRENTS</p>
