@@ -21,6 +21,7 @@ let withingsRows = [];
 let todayFoods = [];
 let libraryProducts = [];
 let mealPhotoDataUrl = null;
+let mealPhotoRevision = 0;
 let mealAnalysisItems = [];
 let mealAnalysisBusy = false;
 
@@ -1206,22 +1207,36 @@ async function fileToMealDataUrl(file) {
 async function handleMealPhotoSelection(event) {
   const file = event.target.files?.[0];
   if (!file) return;
+
+  // Chaque nouvelle sélection invalide toute analyse ou préparation précédente.
+  const revision = ++mealPhotoRevision;
+  mealPhotoDataUrl = null;
+  $("analyzeMealPhoto").disabled = true;
+  $("mealPhotoPreview")?.removeAttribute("src");
+  $("mealPhotoPreviewWrap")?.classList.add("hidden");
+  $("mealAnalysisResults")?.classList.add("hidden");
+  mealAnalysisItems = [];
+  showMessage("mealPhotoMessage", "Préparation de la photo…");
+
   try {
-    showMessage("mealPhotoMessage", "Préparation de la photo…");
-    mealPhotoDataUrl = await fileToMealDataUrl(file);
-    $("mealPhotoPreview").src = mealPhotoDataUrl;
+    const preparedDataUrl = await fileToMealDataUrl(file);
+    if (revision !== mealPhotoRevision) return;
+
+    mealPhotoDataUrl = preparedDataUrl;
+    $("mealPhotoPreview").src = preparedDataUrl;
     $("mealPhotoPreviewWrap")?.classList.remove("hidden");
     $("analyzeMealPhoto").disabled = false;
-    $("mealAnalysisResults")?.classList.add("hidden");
-    mealAnalysisItems = [];
     showMessage("mealPhotoMessage", "Photo prête. Tu peux lancer l'analyse.");
   } catch (error) {
+    if (revision !== mealPhotoRevision) return;
     clearMealPhoto();
     showMessage("mealPhotoMessage", error.message || "Impossible de préparer la photo.", true);
   }
 }
 
 function clearMealPhoto() {
+  // Invalide aussi une réponse réseau qui arriverait après l'annulation.
+  mealPhotoRevision++;
   mealPhotoDataUrl = null;
   if ($("mealPhotoInput")) $("mealPhotoInput").value = "";
   if ($("mealPhotoPreview")) $("mealPhotoPreview").removeAttribute("src");
@@ -1239,14 +1254,18 @@ async function analyzeMealPhoto() {
   if (!mealPhotoDataUrl || mealAnalysisBusy) return;
 
   mealAnalysisBusy = true;
+  const requestRevision = mealPhotoRevision;
+  const requestImage = mealPhotoDataUrl;
   const button = $("analyzeMealPhoto");
   button.disabled = true;
   showMessage("mealPhotoMessage", "Analyse en cours… Cela peut prendre quelques secondes.");
 
   try {
     const { data, error } = await client.functions.invoke("analyze-meal-photo", {
-      body: { image: mealPhotoDataUrl }
+      body: { image: requestImage }
     });
+    // Une nouvelle photo ou une annulation rend cette réponse obsolète.
+    if (requestRevision !== mealPhotoRevision) return;
     if (error) {
       let detail = error.message || "Erreur lors de l'appel de la fonction.";
       try {
@@ -1263,25 +1282,34 @@ async function analyzeMealPhoto() {
     }
 
     mealAnalysisItems = data.items.map((item, index) => {
-      const grams = Math.max(0.1, Number(item.estimated_grams) || 100);
+      const grams = Number(item.estimated_grams);
+      const name = String(item.name || "").trim();
+      const nutrition = ["kcal", "protein_g", "carbs_g", "fat_g"]
+        .map(key => Number(item[key]));
+
+      if (!name || !Number.isFinite(grams) || grams <= 0 || grams > 5000 ||
+          nutrition.some(value => !Number.isFinite(value) || value < 0)) {
+        throw new Error("L'analyse a retourné un aliment ou une quantité nutritionnelle invalide. Relance l'analyse ou ajoute cet aliment manuellement.");
+      }
+
       const factor = grams / 100;
-      const name = String(item.name || "Aliment à préciser");
       const normalizeName = value => String(value || "").trim().toLocaleLowerCase("fr")
         .normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
       const libraryMatch = libraryProducts.find(product =>
         normalizeName(product.name) === normalizeName(name) &&
         String(product.nutrition_basis_unit || "g") === "g"
       );
+
       return {
         id: `meal-${Date.now()}-${index}`,
         name,
         preparation: String(item.preparation || ""),
         grams,
-        kcal100: libraryMatch ? Number(libraryMatch.kcal) || 0 : (Number(item.kcal) || 0) / factor,
-        protein100: libraryMatch ? Number(libraryMatch.protein_g) || 0 : (Number(item.protein_g) || 0) / factor,
-        carbs100: libraryMatch ? Number(libraryMatch.carbs_g) || 0 : (Number(item.carbs_g) || 0) / factor,
-        fat100: libraryMatch ? Number(libraryMatch.fat_g) || 0 : (Number(item.fat_g) || 0) / factor,
-        nutritionSource: libraryMatch ? "bibliothèque personnelle" : "estimation IA",
+        kcal100: libraryMatch ? Number(libraryMatch.kcal) || 0 : nutrition[0] / factor,
+        protein100: libraryMatch ? Number(libraryMatch.protein_g) || 0 : nutrition[1] / factor,
+        carbs100: libraryMatch ? Number(libraryMatch.carbs_g) || 0 : nutrition[2] / factor,
+        fat100: libraryMatch ? Number(libraryMatch.fat_g) || 0 : nutrition[3] / factor,
+        nutritionSource: libraryMatch ? `bibliothèque personnelle · ${libraryMatch.name}` : "estimation IA",
         confidence: String(item.confidence || "medium"),
         assumptions: String(item.assumptions || "")
       };
@@ -1421,6 +1449,13 @@ async function saveAnalyzedMeal() {
     const grams = Number(item.grams);
     if (!name || !Number.isFinite(grams) || grams <= 0 || grams > 5000) {
       showMessage("mealPhotoMessage", "Vérifie le nom et la quantité de chaque aliment (0 à 5 000 g).", true);
+      return;
+    }
+    const rawNutrition = [item.kcal100, item.protein100, item.carbs100, item.fat100].map(Number);
+    if (rawNutrition.some(value => !Number.isFinite(value) || value < 0) ||
+        Number(item.kcal100) > 1000 ||
+        [item.protein100, item.carbs100, item.fat100].some(value => Number(value) > 100)) {
+      showMessage("mealPhotoMessage", `Vérifie les valeurs nutritionnelles de « ${name} » (pour 100 g).`, true);
       return;
     }
     const macros = mealItemMacros(item);
