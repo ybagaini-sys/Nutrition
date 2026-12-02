@@ -1,5 +1,5 @@
 
-const CACHE_NAME = "forme-v2-shell-37";
+const CACHE_NAME = "forme-v2-shell-38";
 
 const APP_SHELL = [
   "./",

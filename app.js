@@ -845,6 +845,53 @@ async function loadRecoveryMetrics() {
    NUTRITION : AFFICHAGE ET HISTORIQUE
 ===================================================== */
 
+
+/* =====================================================
+   TOLERANCE DIGESTIVE : INDICATEUR DE BALLONNEMENT
+   Repère indicatif basé sur les aliments connus pour leur
+   teneur en FODMAP ou leur potentiel de fermentation.
+   Ce n'est ni un diagnostic ni une mesure individuelle.
+===================================================== */
+function getBloatingRisk(name, quantityGrams = null) {
+  const value = String(name || "").toLocaleLowerCase("fr")
+    .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, " ").trim();
+
+  const groups = [
+    { level: "high", terms: ["oignon", "ail", "echalote", "poireau", "pomme", "pommes", "poire", "poires", "mangue", "pasteque", "chou fleur", "champignon", "lait", "lait de vache", "fromage frais", "ricotta", "glace", "miel", "sirop agave", "haricot rouge", "haricots rouges", "pois chiche", "pois chiches", "lentille", "lentilles", "pain de ble", "pain blanc", "pate de ble", "pates de ble", "seigle", "sorbitol", "mannitol", "xylitol"] },
+    { level: "moderate", terms: ["avocat", "brocoli", "chou", "choux", "asperge", "betterave", "chou de bruxelles", "noix de cajou", "pistache", "yaourt", "yogourt", "fromage blanc", "abricot", "cerise", "nectarine", "peche", "prune", "blé", "ble", "avoine", "pois"] },
+    { level: "low", terms: ["riz", "pomme de terre", "pommes de terre", "carotte", "courgette", "concombre", "tomate", "salade", "epinard", "aubergine", "poivron", "orange", "mandarine", "kiwi", "fraise", "myrtille", "ananas", "raisin", "banane", "oeuf", "oeufs", "poulet", "dinde", "boeuf", "porc", "poisson", "saumon", "thon", "huile d olive", "huile de colza", "quinoa", "mais", "tofu ferme", "lait sans lactose", "fromage a pate dure"] }
+  ];
+  for (const group of groups) {
+    if (group.terms.some(term => value === term || value.includes(term))) {
+      let level = group.level;
+      const grams = Number(quantityGrams);
+      if (Number.isFinite(grams) && grams > 0) {
+        if (level === "moderate" && grams >= 150) level = "high";
+        if (level === "low" && grams >= 300 && ["banane", "mais", "quinoa"].some(term => value.includes(term))) level = "moderate";
+      }
+      return level;
+    }
+  }
+  return "unknown";
+}
+
+function bloatingRiskMarkup(name, quantityGrams = null) {
+  const risk = getBloatingRisk(name, quantityGrams);
+  const labels = {
+    low: ["Faible", "success"],
+    moderate: ["Modéré", "warning"],
+    high: ["Élevé", "danger"],
+    unknown: ["Non évalué", "neutral"]
+  };
+  const [label, tone] = labels[risk];
+  const score = { low: 18, moderate: 52, high: 88, unknown: 0 }[risk];
+  return `<span class="bloating-risk ${tone}" title="Risque indicatif de ballonnement : ${label}">
+    <span class="bloating-risk-label">Ballonnement : ${label}</span>
+    <span class="bloating-risk-track ${risk === "unknown" ? "unrated" : ""}"><span style="width:${score}%"></span></span>
+  </span>`;
+}
+
 function renderNutrition() {
   const calories = todayFoods.reduce(
     (sum, item) => sum + Number(item.kcal || 0),
@@ -912,6 +959,7 @@ function renderNutrition() {
       <div class="food-history-item">
         <div class="food-history-info">
           <strong>${name}</strong>
+          ${bloatingRiskMarkup(item.product_name_snapshot, item.quantity_g ?? item.quantity_value)}
           <p class="muted">${time} · ${quantity} ${unitLabel}</p>
           <small>${kcal} kcal · ${proteinValue} g protéines</small>
         </div>
@@ -1339,6 +1387,7 @@ function renderMealAnalysisItems() {
     const macros = mealItemMacros(item);
     return `<div class="meal-ingredient" data-meal-id="${escapeHTML(item.id)}">
       <div class="meal-ingredient-top"><label>Aliment<input class="meal-item-name" type="text" maxlength="120" value="${escapeHTML(item.name)}"></label><button class="quiet meal-item-remove" type="button" data-remove-meal-item="${escapeHTML(item.id)}" aria-label="Retirer cet aliment">×</button></div>
+      ${bloatingRiskMarkup(item.name, item.grams)}
       ${item.preparation ? `<p class="meal-item-assumption">Préparation : ${escapeHTML(item.preparation)}</p>` : ""}
       <p class="meal-item-source">Valeurs : ${escapeHTML(item.nutritionSource || "estimation IA")}</p>
       <label>Quantité estimée (g)<input class="meal-item-grams" type="number" min="0.1" max="5000" step="1" value="${number(item.grams, 1).replace(/\s/g, "").replace(",", ".")}"></label>
@@ -1403,6 +1452,8 @@ function handleMealIngredientInput(event) {
       break;
     }
   }
+  const riskHost = card.querySelector(".bloating-risk");
+  if (riskHost) riskHost.outerHTML = bloatingRiskMarkup(item.name, item.grams);
   const macros = mealItemMacros(item);
   const macroHost = card.querySelector(".meal-item-macros");
   if (macroHost) macroHost.innerHTML = `<span>${Math.round(macros.kcal)} kcal</span><span>P ${number(macros.protein, 1)} g</span><span>G ${number(macros.carbs, 1)} g</span><span>L ${number(macros.fat, 1)} g</span>`;
@@ -2039,6 +2090,8 @@ function showScannedProduct() {
   if (!product) return;
 
   setText("scannedProductName", product.name);
+  const scanRiskHost = $("scanBloatingRisk");
+  if (scanRiskHost) scanRiskHost.innerHTML = bloatingRiskMarkup(product.name);
 
   setText(
     "scannedProductDetails",
@@ -2148,6 +2201,7 @@ function renderFoodLibrary() {
     <div class="library-item">
       <div class="library-item-info">
         <strong>${escapeHTML(product.name)}</strong>
+        ${bloatingRiskMarkup(product.name)}
         <small>${escapeHTML(product.brand || "Sans marque")} · ${number(product.kcal, 0)} kcal · ${number(product.protein_g)} g protéines / 100 ${product.nutrition_basis_unit || "g"}</small>
       </div>
       <div class="library-item-actions">
