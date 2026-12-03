@@ -2017,24 +2017,33 @@ async function startScanner() {
   );
 
   try {
-    // Lire les codes produits linéaires ET les DataMatrix GS1 présents sur
-    // certains emballages suisses. Le DataMatrix peut contenir le GTIN (AI 01).
+    // iPhone : privilégier la caméra arrière, une image suffisamment détaillée
+    // et l'autofocus continu lorsqu'il est pris en charge par Safari/iOS.
+    // Les hints activent explicitement les formats utiles, dont DataMatrix,
+    // et TRY_HARDER demande à ZXing d'essayer des décodages plus robustes.
     const hints = new Map();
-    hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [
-      ZXing.BarcodeFormat.EAN_13,
-      ZXing.BarcodeFormat.EAN_8,
-      ZXing.BarcodeFormat.UPC_A,
-      ZXing.BarcodeFormat.UPC_E,
-      ZXing.BarcodeFormat.DATA_MATRIX
-    ]);
-    hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
-    scannerReader = new ZXing.BrowserMultiFormatReader(hints);
+    if (ZXing.DecodeHintType && ZXing.BarcodeFormat) {
+      hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
+      hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [
+        ZXing.BarcodeFormat.EAN_13,
+        ZXing.BarcodeFormat.EAN_8,
+        ZXing.BarcodeFormat.UPC_A,
+        ZXing.BarcodeFormat.UPC_E,
+        ZXing.BarcodeFormat.DATA_MATRIX
+      ].filter(value => value !== undefined));
+      hints.set(ZXing.DecodeHintType.CHARACTER_SET, "UTF-8");
+    }
+    scannerReader = new ZXing.BrowserMultiFormatReader(hints, 180);
 
     scannerControls = await scannerReader.decodeFromConstraints(
       {
         audio: false,
         video: {
-          facingMode: { ideal: "environment" }
+          facingMode: { ideal: "environment" },
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+          frameRate: { ideal: 30, max: 30 },
+          advanced: [{ focusMode: "continuous" }]
         }
       },
       video,
@@ -2061,11 +2070,23 @@ async function startScanner() {
       }
     );
 
+    // Safari peut ignorer les contraintes avancées à l'ouverture. On tente
+    // donc aussi de demander l'autofocus continu directement à la piste vidéo.
+    try {
+      const stream = video.srcObject;
+      const track = stream?.getVideoTracks?.()[0];
+      if (track?.applyConstraints) {
+        await track.applyConstraints({ advanced: [{ focusMode: "continuous" }] });
+      }
+    } catch (focusError) {
+      console.debug("Autofocus continu non configurable par le navigateur", focusError);
+    }
+
     scannerBusy = false;
 
     showMessage(
       "scannerMessage",
-      "Place le code-barres devant la caméra."
+      "Caméra active. Place le code dans le cadre, à environ 10–20 cm, puis attends la mise au point."
     );
 
   } catch (error) {
