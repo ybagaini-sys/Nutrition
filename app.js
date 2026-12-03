@@ -1934,6 +1934,46 @@ function renderSingleChart(
    SCANNER EAN - ZXING - OPEN FOOD FACTS
 ===================================================== */
 
+function isValidGtin(value) {
+  if (!/^(?:\d{8}|\d{12,14})$/.test(value)) return false;
+  const digits = value.split("").map(Number);
+  const check = digits.pop();
+  let sum = 0;
+  let weight = 3;
+  for (let i = digits.length - 1; i >= 0; i--) {
+    sum += digits[i] * weight;
+    weight = weight === 3 ? 1 : 3;
+  }
+  return (10 - (sum % 10)) % 10 === check;
+}
+
+function extractProductGtin(rawValue) {
+  const value = String(rawValue || "").replace(/\u001d/g, "<GS>").trim();
+
+  // GS1 DataMatrix : AI 01 suivi d'un GTIN-14. Accepte aussi le préfixe ]d2.
+  const gs1Match = value.match(/(?:^|\D)01(\d{14})(?=$|\D)/);
+  if (gs1Match) {
+    const gtin14 = gs1Match[1];
+    if (isValidGtin(gtin14)) {
+      // Open Food Facts référence souvent le même produit en EAN-13.
+      const compact = gtin14.replace(/^0+/, "");
+      if ([8, 12, 13, 14].includes(compact.length) && isValidGtin(compact)) return compact;
+      return gtin14;
+    }
+  }
+
+  // Code linéaire EAN/UPC ou GTIN brut décodé depuis le DataMatrix.
+  const digits = value.replace(/\D/g, "");
+  if ([8, 12, 13, 14].includes(digits.length) && isValidGtin(digits)) return digits;
+
+  // Certains lecteurs retournent le GTIN-14 avec des zéros de remplissage.
+  if (digits.length > 14) {
+    const candidates = [digits.slice(-14), digits.slice(-13), digits.slice(-12), digits.slice(-8)];
+    return candidates.find(candidate => [8, 12, 13, 14].includes(candidate.length) && isValidGtin(candidate)) || null;
+  }
+  return null;
+}
+
 async function startScanner() {
   if (scannerControls || scannerBusy) return;
 
@@ -1977,14 +2017,17 @@ async function startScanner() {
   );
 
   try {
-    // Limiter la lecture aux codes produits : ignorer les DataMatrix/QR de traçabilité.
+    // Lire les codes produits linéaires ET les DataMatrix GS1 présents sur
+    // certains emballages suisses. Le DataMatrix peut contenir le GTIN (AI 01).
     const hints = new Map();
     hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [
       ZXing.BarcodeFormat.EAN_13,
       ZXing.BarcodeFormat.EAN_8,
       ZXing.BarcodeFormat.UPC_A,
-      ZXing.BarcodeFormat.UPC_E
+      ZXing.BarcodeFormat.UPC_E,
+      ZXing.BarcodeFormat.DATA_MATRIX
     ]);
+    hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
     scannerReader = new ZXing.BrowserMultiFormatReader(hints);
 
     scannerControls = await scannerReader.decodeFromConstraints(
@@ -1999,11 +2042,18 @@ async function startScanner() {
         if (result && !scanDetected) {
           scanDetected = true;
 
-          const barcode = String(result.getText() || "").replace(/\D/g, "");
+          const rawValue = String(result.getText() || "").trim();
+          const barcode = extractProductGtin(rawValue);
+          const format = result.getBarcodeFormat?.()?.toString?.() || "inconnu";
 
           await stopScanner();
-          if (![8, 12, 13].includes(barcode.length)) {
-            showMessage("scannerMessage", "Code produit non reconnu. Vise le code EAN imprimé sous le code carré.", true);
+          if (!barcode) {
+            $("scannerPanel")?.classList.remove("hidden");
+            showMessage(
+              "scannerMessage",
+              `Code ${format} détecté, mais aucun GTIN produit exploitable n'a été trouvé. Essaie le code EAN si l'emballage en possède un.`,
+              true
+            );
             return;
           }
           await lookupOpenFoodFacts(barcode);
