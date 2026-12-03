@@ -27,6 +27,9 @@ let mealAnalysisBusy = false;
 
 let scannerReader = null;
 let scannerControls = null;
+let scannerStream = null;
+let scannerFrameTimer = null;
+let scannerCanvas = null;
 let scannedProductData = null;
 let scannerBusy = false;
 let scanDetected = false;
@@ -1979,159 +1982,193 @@ async function startScanner() {
 
   const video = $("scannerVideo");
   const panel = $("scannerPanel");
-
   if (!video || !panel) return;
 
-  if (!window.ZXing?.BrowserMultiFormatReader) {
-    showMessage(
-      "scannerMessage",
-      "Le lecteur ZXing n'a pas pu être chargé. Vérifie ta connexion Internet.",
-      true
-    );
-
+  if (!window.ZXing?.DataMatrixReader || !window.ZXing?.MultiFormatReader ||
+      !window.ZXing?.RGBLuminanceSource || !window.ZXing?.BinaryBitmap ||
+      !window.ZXing?.HybridBinarizer) {
     panel.classList.remove("hidden");
+    showMessage("scannerMessage", "Le moteur de lecture n'a pas pu être chargé. Vérifie la connexion Internet.", true);
     return;
   }
 
   if (!navigator.mediaDevices?.getUserMedia) {
     panel.classList.remove("hidden");
-
-    showMessage(
-      "scannerMessage",
-      "La caméra nécessite une connexion sécurisée HTTPS et un navigateur compatible.",
-      true
-    );
-
+    showMessage("scannerMessage", "La caméra nécessite HTTPS et un navigateur compatible.", true);
     return;
   }
 
   scannerBusy = true;
   scanDetected = false;
-
   panel.classList.remove("hidden");
   $("scannedProduct")?.classList.add("hidden");
-
-  showMessage(
-    "scannerMessage",
-    "Demande d'autorisation de la caméra…"
-  );
+  showMessage("scannerMessage", "Ouverture de la caméra arrière…");
 
   try {
-    // iPhone : privilégier la caméra arrière, une image suffisamment détaillée
-    // et l'autofocus continu lorsqu'il est pris en charge par Safari/iOS.
-    // Les hints activent explicitement les formats utiles, dont DataMatrix,
-    // et TRY_HARDER demande à ZXing d'essayer des décodages plus robustes.
-    const hints = new Map();
-    if (ZXing.DecodeHintType && ZXing.BarcodeFormat) {
-      hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
-      hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [
-        ZXing.BarcodeFormat.EAN_13,
-        ZXing.BarcodeFormat.EAN_8,
-        ZXing.BarcodeFormat.UPC_A,
-        ZXing.BarcodeFormat.UPC_E,
-        ZXing.BarcodeFormat.DATA_MATRIX
-      ].filter(value => value !== undefined));
-      hints.set(ZXing.DecodeHintType.CHARACTER_SET, "UTF-8");
-    }
-    scannerReader = new ZXing.BrowserMultiFormatReader(hints, 180);
-
-    scannerControls = await scannerReader.decodeFromConstraints(
-      {
-        audio: false,
-        video: {
-          facingMode: { ideal: "environment" },
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
-          frameRate: { ideal: 30, max: 30 },
-          advanced: [{ focusMode: "continuous" }]
-        }
-      },
-      video,
-      async (result, error) => {
-        if (result && !scanDetected) {
-          scanDetected = true;
-
-          const rawValue = String(result.getText() || "").trim();
-          const barcode = extractProductGtin(rawValue);
-          const format = result.getBarcodeFormat?.()?.toString?.() || "inconnu";
-
-          await stopScanner();
-          if (!barcode) {
-            $("scannerPanel")?.classList.remove("hidden");
-            showMessage(
-              "scannerMessage",
-              `Code ${format} détecté, mais aucun GTIN produit exploitable n'a été trouvé. Essaie le code EAN si l'emballage en possède un.`,
-              true
-            );
-            return;
-          }
-          await lookupOpenFoodFacts(barcode);
-        }
+    // On demande d'abord une caméra arrière sans imposer une résolution trop élevée :
+    // Safari choisit ainsi un mode réellement supporté par le capteur.
+    scannerStream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: {
+        facingMode: { ideal: "environment" },
+        width: { ideal: 1280 },
+        height: { ideal: 720 },
+        frameRate: { ideal: 24, max: 30 }
       }
-    );
+    });
 
-    // Safari peut ignorer les contraintes avancées à l'ouverture. On tente
-    // donc aussi de demander l'autofocus continu directement à la piste vidéo.
+    video.srcObject = scannerStream;
+    video.setAttribute("playsinline", "true");
+    video.muted = true;
+    await video.play();
+
+    const track = scannerStream.getVideoTracks()[0];
     try {
-      const stream = video.srcObject;
-      const track = stream?.getVideoTracks?.()[0];
-      if (track?.applyConstraints) {
+      const caps = track?.getCapabilities?.();
+      if (caps?.focusMode?.includes("continuous")) {
         await track.applyConstraints({ advanced: [{ focusMode: "continuous" }] });
       }
     } catch (focusError) {
-      console.debug("Autofocus continu non configurable par le navigateur", focusError);
+      console.debug("Autofocus continu non disponible", focusError);
     }
 
+    scannerCanvas = document.createElement("canvas");
+    scannerControls = { stop: () => { if (scannerFrameTimer) cancelAnimationFrame(scannerFrameTimer); scannerFrameTimer = null; } };
     scannerBusy = false;
-
-    showMessage(
-      "scannerMessage",
-      "Caméra active. Place le code dans le cadre, à environ 10–20 cm, puis attends la mise au point."
-    );
-
+    showMessage("scannerMessage", "Recherche EAN et DataMatrix… Maintiens le code net et entièrement visible.");
+    scanFrameLoop(video);
   } catch (error) {
     console.error("Erreur caméra", error);
-
     scannerBusy = false;
     await stopScanner();
-
     panel.classList.remove("hidden");
-
-    showMessage(
-      "scannerMessage",
-      `Impossible d'ouvrir la caméra : ${error.message || "autorisation refusée"}.`,
-      true
-    );
+    showMessage("scannerMessage", `Impossible d'ouvrir la caméra : ${error.message || "autorisation refusée"}.`, true);
   }
+}
+
+function makeZXingBitmap(canvas) {
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  const image = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const source = new ZXing.RGBLuminanceSource(image.data, image.width, image.height);
+  return new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(source));
+}
+
+function decodeCanvasWith(reader, canvas) {
+  try {
+    const bitmap = makeZXingBitmap(canvas);
+    return reader.decode(bitmap);
+  } catch (_) {
+    return null;
+  } finally {
+    try { reader.reset?.(); } catch (_) {}
+  }
+}
+
+function rotateVideoFrame(video, canvas, quarterTurns) {
+  const sourceW = video.videoWidth;
+  const sourceH = video.videoHeight;
+  const swap = quarterTurns % 2 === 1;
+  canvas.width = swap ? sourceH : sourceW;
+  canvas.height = swap ? sourceW : sourceH;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  ctx.save();
+  if (quarterTurns === 1) {
+    ctx.translate(canvas.width, 0); ctx.rotate(Math.PI / 2);
+  } else if (quarterTurns === 2) {
+    ctx.translate(canvas.width, canvas.height); ctx.rotate(Math.PI);
+  } else if (quarterTurns === 3) {
+    ctx.translate(0, canvas.height); ctx.rotate(-Math.PI / 2);
+  }
+  ctx.drawImage(video, 0, 0, sourceW, sourceH);
+  ctx.restore();
+}
+
+async function handleScannerResult(result) {
+  if (!result || scanDetected) return;
+  scanDetected = true;
+  const rawValue = String(result.getText?.() || "").trim();
+  const barcode = extractProductGtin(rawValue);
+  const format = result.getBarcodeFormat?.()?.toString?.() || "inconnu";
+  await stopScanner();
+  if (!barcode) {
+    $("scannerPanel")?.classList.remove("hidden");
+    showMessage("scannerMessage", `Code ${format} détecté, mais aucun GTIN exploitable. Données lues : ${rawValue.slice(0, 80)}`, true);
+    return;
+  }
+  showMessage("scannerMessage", `Code ${format} lu : ${barcode}. Recherche du produit…`);
+  await lookupOpenFoodFacts(barcode);
+}
+
+function scanFrameLoop(video) {
+  if (scanDetected || !scannerStream || video.readyState < 2) {
+    scannerFrameTimer = requestAnimationFrame(() => scanFrameLoop(video));
+    return;
+  }
+
+  // Deux lecteurs distincts : DataMatrix dédié, puis EAN/UPC multiformat.
+  // On essaie les quatre rotations car les emballages frais sont souvent filmés
+  // avec le code dans une orientation différente de celle du téléphone.
+  const dmReader = new ZXing.DataMatrixReader();
+  const hints = new Map();
+  if (ZXing.DecodeHintType && ZXing.BarcodeFormat) {
+    hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
+    hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [
+      ZXing.BarcodeFormat.EAN_13,
+      ZXing.BarcodeFormat.EAN_8,
+      ZXing.BarcodeFormat.UPC_A,
+      ZXing.BarcodeFormat.UPC_E
+    ].filter(Boolean));
+  }
+  const linearReader = new ZXing.MultiFormatReader();
+  linearReader.setHints(hints);
+
+  let found = null;
+  const dmHints = new Map();
+  if (ZXing.DecodeHintType) dmHints.set(ZXing.DecodeHintType.TRY_HARDER, true);
+  dmReader.setHints?.(dmHints);
+  for (let rotation = 0; rotation < 4 && !found; rotation++) {
+    rotateVideoFrame(video, scannerCanvas, rotation);
+    found = decodeCanvasWith(dmReader, scannerCanvas) || decodeCanvasWith(linearReader, scannerCanvas);
+  }
+
+  if (found) {
+    handleScannerResult(found);
+    return;
+  }
+
+  // Cadence modérée pour laisser Safari et l'autofocus stabiliser l'image.
+  scannerFrameTimer = setTimeout(() => {
+    scannerFrameTimer = requestAnimationFrame(() => scanFrameLoop(video));
+  }, 140);
 }
 
 async function stopScanner() {
   scannerBusy = true;
-
   try {
     if (scannerControls) {
       scannerControls.stop();
       scannerControls = null;
     }
-
-    if (scannerReader) {
-      scannerReader.reset();
-      scannerReader = null;
+    if (scannerFrameTimer) {
+      clearTimeout(scannerFrameTimer);
+      cancelAnimationFrame(scannerFrameTimer);
+      scannerFrameTimer = null;
     }
-
+    try { scannerReader?.reset?.(); } catch (_) {}
+    scannerReader = null;
+    if (scannerStream) {
+      scannerStream.getTracks().forEach(track => track.stop());
+      scannerStream = null;
+    }
     const video = $("scannerVideo");
-
     if (video?.srcObject) {
       video.srcObject.getTracks().forEach(track => track.stop());
       video.srcObject = null;
     }
-
   } catch (error) {
     console.warn("Arrêt caméra", error);
   }
-
   scannerBusy = false;
-
   $("scannerPanel")?.classList.add("hidden");
 }
 
