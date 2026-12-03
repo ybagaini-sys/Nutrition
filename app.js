@@ -1951,10 +1951,15 @@ function isValidGtin(value) {
 }
 
 function extractProductGtin(rawValue) {
-  const value = String(rawValue || "").replace(/\u001d/g, "<GS>").trim();
+  // Conserver le séparateur GS (ASCII 29) : il délimite les champs GS1.
+  let value = String(rawValue || "").trim();
+  // Préfixe de symbologie parfois ajouté par les lecteurs de codes-barres.
+  value = value.replace(/^\]d[12]/, "");
 
-  // GS1 DataMatrix : AI 01 suivi d'un GTIN-14. Accepte aussi le préfixe ]d2.
-  const gs1Match = value.match(/(?:^|\D)01(\d{14})(?=$|\D)/);
+  // GS1 DataMatrix : AI (01) est suivi d'un GTIN-14 de longueur fixe.
+  // Ne PAS exiger un séparateur après les 14 chiffres : l'AI suivant (p. ex. 10)
+  // peut commencer immédiatement, comme dans les codes GS1 de produits frais.
+  const gs1Match = value.match(/(?:^|\u001d|\(01\))01?(\d{14})/);
   if (gs1Match) {
     const gtin14 = gs1Match[1];
     if (isValidGtin(gtin14)) {
