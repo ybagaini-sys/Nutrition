@@ -1977,7 +1977,15 @@ async function startScanner() {
   );
 
   try {
-    scannerReader = new ZXing.BrowserMultiFormatReader();
+    // Limiter la lecture aux codes produits : ignorer les DataMatrix/QR de traçabilité.
+    const hints = new Map();
+    hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [
+      ZXing.BarcodeFormat.EAN_13,
+      ZXing.BarcodeFormat.EAN_8,
+      ZXing.BarcodeFormat.UPC_A,
+      ZXing.BarcodeFormat.UPC_E
+    ]);
+    scannerReader = new ZXing.BrowserMultiFormatReader(hints);
 
     scannerControls = await scannerReader.decodeFromConstraints(
       {
@@ -1991,9 +1999,13 @@ async function startScanner() {
         if (result && !scanDetected) {
           scanDetected = true;
 
-          const barcode = result.getText();
+          const barcode = String(result.getText() || "").replace(/\D/g, "");
 
           await stopScanner();
+          if (![8, 12, 13].includes(barcode.length)) {
+            showMessage("scannerMessage", "Code produit non reconnu. Vise le code EAN imprimé sous le code carré.", true);
+            return;
+          }
           await lookupOpenFoodFacts(barcode);
         }
       }
@@ -2075,8 +2087,11 @@ async function lookupOpenFoodFacts(barcode) {
       throw new Error(`Service de recherche inaccessible (${error.message || "erreur de fonction"}).`);
     }
     if (!data?.ok) {
-      const status = data?.upstreamStatus ? `HTTP ${data.upstreamStatus}` : "réseau indisponible";
       const detail = data?.message || "Le service Open Food Facts n'a pas répondu correctement.";
+      if (data?.reason === "invalid_barcode") {
+        throw new Error(`${detail} Vise le code EAN imprimé sous le code carré.`);
+      }
+      const status = data?.upstreamStatus ? `HTTP ${data.upstreamStatus}` : "réseau indisponible";
       throw new Error(`${detail} (${status}).`);
     }
     if (!data.found || !data.product) {
